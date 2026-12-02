@@ -10,7 +10,7 @@ import time
 import traceback
 import weakref
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Sequence, Sized
 from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
@@ -70,6 +70,7 @@ from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.executor.abstract import Executor, FailureCallback
 from vllm.v1.executor.vllm_net_devices import set_worker_net_device
+from vllm.v1.metrics.stats import SchedulerIterationDetails
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     DraftTokenIds,
@@ -95,10 +96,18 @@ class FutureWrapper(Future):
         futures_queue: deque["FutureWrapper"],
         get_response: Callable[[], Any],
         aggregate: Callable = lambda x: x,
+        response_ready: Callable[[], bool] | None = None,
+        wait_for_response: Callable[[Sized, float], None] | None = None,
     ):
         self.futures_queue = futures_queue
         self.get_response = get_response
         self.aggregate = aggregate
+        # Non-blocking check for whether get_response() can return without
+        # waiting. If None, poll() treats the response as ready (and blocks).
+        self.response_ready = response_ready
+        # Spins until get_response() is ready, the given collection is non-empty
+        # or time.monotonic() reaches the given deadline.
+        self.wait_for_response = wait_for_response
         super().__init__()
         self.futures_queue.appendleft(self)
 
@@ -111,6 +120,22 @@ class FutureWrapper(Future):
             future = self.futures_queue.pop()
             future._wait_for_response()
         return super().result()
+
+    def poll(self) -> bool:
+        while not self.done():
+            future = self.futures_queue[-1]
+            if future.response_ready is not None and not future.response_ready():
+                return False
+            self.futures_queue.pop()
+            future._wait_for_response()
+        return True
+
+    def wait_briefly(self, pending: Sized, deadline: float) -> None:
+        """Wait for the oldest uncollected response, until `pending` is non-empty
+        or time.monotonic() reaches `deadline`. Call after poll() returns False."""
+        wait_for_response = self.futures_queue[-1].wait_for_response
+        if wait_for_response is not None:
+            wait_for_response(pending, deadline)
 
     def _wait_for_response(self):
         try:
@@ -429,8 +454,8 @@ class MultiprocExecutor(Executor):
             ec_output_aggregator=self.ec_output_aggregator,
         )
 
-    def execute_dummy_batch(self) -> None:
-        self.collective_rpc(
+    def execute_dummy_batch(self) -> list[SchedulerIterationDetails] | None:
+        return self.collective_rpc(
             "execute_dummy_batch",
             unique_reply_rank=self.output_rank,
             timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
@@ -549,8 +574,18 @@ class MultiprocExecutor(Executor):
 
             return responses[0] if output_rank is not None else responses
 
+        def wait_for_response(pending: Sized, deadline: float) -> None:
+            for mq in response_mqs:
+                if not mq.readable():
+                    mq.spin_until_readable(pending, deadline)
+                    return
+
         future = FutureWrapper(
-            self.futures_queue, get_response=get_response, aggregate=aggregate
+            self.futures_queue,
+            get_response=get_response,
+            aggregate=aggregate,
+            response_ready=lambda: all(mq.readable() for mq in response_mqs),
+            wait_for_response=wait_for_response,
         )
 
         return future if non_block else future.result()
@@ -667,7 +702,7 @@ class MultiprocExecutor(Executor):
         return True
 
 
-@dataclass
+@dataclass(slots=True)
 class UnreadyWorkerProcHandle:
     """WorkerProcess handle before READY."""
 
@@ -677,7 +712,7 @@ class UnreadyWorkerProcHandle:
     death_writer: Connection | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class WorkerProcHandle:
     proc: BaseProcess
     rank: int
@@ -703,6 +738,31 @@ class WorkerProcHandle:
             peer_worker_response_mqs=peer_worker_response_mqs,
             death_writer=unready_handle.death_writer,
         )
+
+
+def _make_worker_signal_handler(
+    shutdown_requested: threading.Event, teardown_started: threading.Event
+):
+    """SIGTERM/SIGINT handler for a worker process.
+
+    Raises SystemExit on the first signal, even if the death-pipe monitor has
+    already set ``shutdown_requested`` (it cannot wake a worker blocked on a
+    remote MQ read). Ignores signals once ``teardown_started`` is set.
+    """
+    raised = False
+
+    def handler(signum, frame):
+        nonlocal raised
+        if raised or teardown_started.is_set():
+            return
+        raised = True
+        shutdown_requested.set()
+        logger.debug("WorkerProc handling signal %d, raising SystemExit", signum)
+        if signum == signal.SIGTERM:
+            get_watch_dog().handle_failure(signal.Signals(signum).name)
+        raise SystemExit()
+
+    return handler
 
 
 class WorkerProc:
@@ -969,15 +1029,10 @@ class WorkerProc:
         # SystemExit exception is only raised once to allow this and worker
         # processes to terminate without error
         shutdown_requested = threading.Event()
-
-        def signal_handler(signum, frame):
-            nonlocal shutdown_requested
-            if not shutdown_requested.is_set():
-                shutdown_requested.set()
-                logger.debug(
-                    "WorkerProc handling signal %d, raising SystemExit", signum
-                )
-                raise SystemExit()
+        teardown_started = threading.Event()
+        signal_handler = _make_worker_signal_handler(
+            shutdown_requested, teardown_started
+        )
 
         # Either SIGTERM or SIGINT will terminate the worker
         signal.signal(signal.SIGTERM, signal_handler)
@@ -1066,6 +1121,7 @@ class WorkerProc:
             # any worker dies. Set this value so we don't re-throw
             # SystemExit() to avoid zmq exceptions in __del__.
             shutdown_requested.set()
+            teardown_started.set()
 
         except SystemExit as e:
             # SystemExit is raised on SIGTERM or SIGKILL, which usually indicates that
@@ -1080,6 +1136,7 @@ class WorkerProc:
             raise e
 
         finally:
+            teardown_started.set()
             if ready_writer is not None:
                 ready_writer.close()
             if death_pipe is not None:
@@ -1153,10 +1210,19 @@ class WorkerProc:
 
     def worker_busy_loop(self):
         """Main busy loop for Multiprocessing Workers."""
-        assert self.rpc_broadcast_mq is not None
+        rpc_mq = self.rpc_broadcast_mq
+        watch_dog = get_watch_dog()
+        assert rpc_mq is not None
         while True:
-            with get_watch_dog().disable():
-                rpc_request = self.rpc_broadcast_mq.dequeue(indefinite=True)
+            # Poll for finished KV transfers until the next RPC arrives.
+            while (poll_time := self.worker.next_kv_transfer_poll_time()) is not None:
+                rpc_mq.spin_until_readable((), poll_time)
+                if rpc_mq.shutting_down or rpc_mq.readable():
+                    break
+                watch_dog.feed()
+                self.worker.poll_kv_transfers()
+            with watch_dog.disable():
+                rpc_request = rpc_mq.dequeue(indefinite=True)
             self._execute_worker_rpc(rpc_request)
             del rpc_request
 
